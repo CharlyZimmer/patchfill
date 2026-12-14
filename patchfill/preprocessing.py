@@ -127,6 +127,24 @@ def _to_zarr_with_retry(
     zarr.consolidate_metadata(path)
 
 
+LAND_MASK_MIN_LATITUDE = -83.87
+
+
+def land_mask(lat, lon, min_latitude=LAND_MASK_MIN_LATITUDE) -> np.ndarray:
+    """Boolean (lat, lon) land mask from global_land_mask, evaluated at the cell centres.
+
+    Point lookup, so it works for any regular lat/lon grid. Latitudes below
+    min_latitude (Antarctic interior) are set to False, as in preprocess().
+    """
+    lat = np.asarray(lat, dtype=float)
+    lon = np.asarray(lon, dtype=float)
+    lon_grid, lat_grid = np.meshgrid(lon, lat)
+    lm = globe.is_land(lat_grid, lon_grid)
+    if min_latitude is not None:
+        lm &= lat_grid >= min_latitude
+    return lm
+
+
 def reverse_normalization(arr, norm_range):
     """Invert min-max normalization."""
     return arr * (norm_range[1] - norm_range[0]) + norm_range[0]
@@ -185,12 +203,9 @@ def preprocess(var, output_path, norm_range, block_size, patch_overlap, aux_vars
         av_norm = aux.get('valid_range') or aux['computed_range']
         ds[aux['var']] = (ds[aux['var']] - av_norm[0]) / (av_norm[1] - av_norm[0])
 
-    lon_grid, lat_grid = np.meshgrid(ds.lon.values, ds.lat.values)
-    lm0 = da.from_array(globe.is_land(lat_grid, lon_grid)).rechunk((chunk_size[1], chunk_size[2]))
+    lm0 = da.from_array(land_mask(ds.lat.values, ds.lon.values)).rechunk((chunk_size[1], chunk_size[2]))
     lm = da.stack([lm0] * ds.sizes['time'], axis=0).rechunk(chunk_size)
     ds = ds.assign(land_mask=(['time', 'lat', 'lon'], lm))
-    min_latitude = -83.87
-    ds['land_mask'] = ds['land_mask'].where(ds['lat'] >= min_latitude, other=False)
     ds[var] = ds[var].where(ds['land_mask'])
 
     clear_directory(output_path + preprocessed_name)

@@ -61,10 +61,7 @@ def assign_block_split(x: xr.Dataset, block_size: Sequence[Tuple[str, int]] = No
 
     def _assign_split(x, block_id=None):
         if block_id is not None:
-            if seed is None:
-                random.seed(cantor_tuple(block_id))
-            else:
-                random.seed(cantor_tuple(list(block_id) + [seed]))
+            random.seed(block_key(block_id, seed))
         return x + (random.random() < split)
 
     def block_rand(x):
@@ -227,6 +224,22 @@ def cantor_tuple(index_list: list):
     for x in index_list[1:]:
         t = cantor_pairing(t, x)
     return t
+
+
+def block_key(block_id, seed=None) -> int:
+    """Deterministic integer key for a block index tuple (optionally mixed with a seed)."""
+    if seed is None:
+        return cantor_tuple(list(block_id))
+    return cantor_tuple(list(block_id) + [seed])
+
+
+def block_uniform(block_id, seed=None) -> float:
+    """Deterministic uniform [0, 1) draw per block.
+
+    Same value assign_block_split() compares against its split fraction, but without
+    touching the global random state.
+    """
+    return random.Random(block_key(block_id, seed)).random()
 
 
 def iter_data_var_blocks_with_indexers(ds: xr.Dataset, block_size, strides) \
