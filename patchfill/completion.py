@@ -2,6 +2,12 @@
 
 Public API:
     fill_dataset(predict_fn, path, var, aux_vars, block_size, patch_overlap, norm_range, batch_size)
+        one variable on one grid, the model predicts the middle frame of each patch
+    fill_multimodal(predict_fn, specs, outputs, cfg)
+        several modalities on nested grids and different time steps, all target modalities are
+        filled in one pass (see the second half of this file)
+
+fill_dataset:
 
 predict_fn is a callable with signature:
     batch_np: np.ndarray  # (B, T, H, W, C) channels-last float32
@@ -11,14 +17,19 @@ The function is model-agnostic: no torch or TF imports here.
 """
 
 import itertools
-from typing import Callable, Dict, Iterator, List, Optional, Tuple
+import math
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 import tqdm
 import xarray as xr
 import zarr
 
-from patchfill.preprocessing import calculate_total_chunks, get_chunk_sizes, reverse_normalization
+from patchfill.multimodal import ModalitySpec, window_frames
+from patchfill.preprocessing import (calculate_total_chunks, get_chunk_sizes, land_mask,
+                                     reverse_normalization)
 
 
 def _iter_blocks_with_padding(
@@ -306,3 +317,248 @@ def fill_dataset(
         _reverse_normalize_inplace(zarr_store, var + '_no_gaps', norm_range)
 
     _apply_land_mask_inplace(zarr_store, var + '_no_gaps')
+
+
+# ============================================================================= multi-modal
+
+@dataclass
+class FillConfig:
+    """Patches for ``fill_multimodal``: tiles (degrees) x time windows (days).
+
+    Tiles never overlap. Windows start every ``keep_days``; only the frames whose midpoint lies in
+    the central ``keep_days`` of a window are written, so every pixel is predicted exactly once.
+    ``keep_days == window_days``: windows don't overlap either.
+
+    ``fill_classes``: values of ``ModalitySpec.classes`` that may be filled, all other gaps stay NaN.
+    ``tile_offset_deg`` shifts the tile grid (south and east), e.g. to study edge effects. The strip
+    north/west of the first and south/east of the last tile is then not filled.
+    """
+    start: str
+    end: str                      # inclusive
+    fill_classes: Sequence[int]
+    tile_deg: float = 8.0
+    window_days: int = 30
+    keep_days: int = 30
+    tile_offset_deg: float = 0.0
+    batch_size: int = 32
+
+    def __post_init__(self):
+        if not 0 < self.keep_days <= self.window_days:
+            raise ValueError("need 0 < keep_days <= window_days")
+        if self.t1 < self.t0:
+            raise ValueError("end is before start")
+
+    @property
+    def t0(self) -> np.datetime64:
+        return np.datetime64(self.start, "D")
+
+    @property
+    def t1(self) -> np.datetime64:
+        return np.datetime64(self.end, "D")
+
+    @property
+    def n_windows(self) -> int:
+        return math.ceil(((self.t1 - self.t0).astype(int) + 1) / self.keep_days)
+
+    def window_start(self, i: int) -> np.datetime64:
+        return self.t0 + np.timedelta64(i * self.keep_days - (self.window_days - self.keep_days) // 2, "D")
+
+
+def output_frames(spec: ModalitySpec, cfg: FillConfig) -> np.ndarray:
+    """Indices of the frames of ``spec`` in the filled cube: time stamps within [start, end]."""
+    return np.nonzero((spec.day >= cfg.t0) & (spec.day <= cfg.t1))[0]
+
+
+def frame_owner(spec: ModalitySpec, cfg: FillConfig) -> np.ndarray:
+    """Window that writes each output frame: the one whose kept days contain the frame midpoint.
+    (A frame stamped before ``end`` can have its midpoint after it: then the last window.)"""
+    idx = output_frames(spec, cfg)
+    mid = (spec.day[idx] - cfg.t0).astype(int) + spec.t_len[idx] / 2
+    return np.minimum((mid // cfg.keep_days).astype(int), cfg.n_windows - 1)
+
+
+def fill_tiles(spec: ModalitySpec, cfg: FillConfig) -> List[Tuple[float, float]]:
+    """(lat_top, lon_left) of all complete tiles."""
+    top, left = spec.lat_edge - cfg.tile_offset_deg, spec.lon_edge + cfg.tile_offset_deg
+    bottom = spec.lat_edge - spec.ds.sizes["lat"] * spec.res
+    right = spec.lon_edge + spec.ds.sizes["lon"] * spec.res
+    lats = np.arange(top, bottom + cfg.tile_deg - 1e-6, -cfg.tile_deg)
+    lons = np.arange(left, right - cfg.tile_deg + 1e-6, cfg.tile_deg)
+    return [(float(a), float(b)) for a in lats for b in lons]
+
+
+def _load_window(specs, land, cfg: FillConfig, i: int) -> Dict[str, Dict[str, np.ndarray]]:
+    """Global frames of all modalities in window ``i``; pixels off land are NaN."""
+    out = {}
+    for s in specs:
+        idx, t_mid, t_len = window_frames(s, cfg.window_start(i), cfg.window_days)
+        sub = s.ds[s.vars].isel(time=idx)
+        data = np.stack([sub[v].values.astype(np.float32) for v in s.vars], axis=1)
+        data[:, :, ~land[s.name]] = np.nan
+        out[s.name] = {"idx": idx, "data": data, "t_mid": t_mid, "t_len": t_len,
+                       "classes": None if s.classes is None else s.classes.isel(time=idx).values}
+    return out
+
+
+def _pad_frames(a: np.ndarray, n: int, value) -> np.ndarray:
+    if a.shape[0] > n:
+        raise ValueError(f"window has {a.shape[0]} frames, the model takes {n}")
+    return np.concatenate([a, np.full((n - a.shape[0],) + a.shape[1:], value, a.dtype)])
+
+
+class _ChunkedAppender:
+    """Appends frames to zarr arrays along time, but only writes whole time chunks."""
+
+    def __init__(self, arrays: Dict[str, zarr.Array]):
+        self.arrays = arrays
+        first = next(iter(arrays.values()))
+        self.chunk, self.total = first.chunks[0], first.shape[0]
+        self.pos = 0
+        self.buffer: Dict[str, np.ndarray] = {}
+
+    def append(self, frames: Dict[str, np.ndarray]):
+        for k, a in frames.items():
+            self.buffer[k] = np.concatenate([self.buffer[k], a]) if k in self.buffer else a
+        n = len(next(iter(self.buffer.values())))
+        if self.pos + n < self.total:
+            n -= n % self.chunk
+        if n == 0:
+            return
+        for k, a in self.buffer.items():
+            self.arrays[k][self.pos:self.pos + n] = a[:n]
+            self.buffer[k] = a[n:]
+        self.pos += n
+
+    def close(self):
+        if self.pos != self.total:
+            raise RuntimeError(f"{self.pos} of {self.total} frames written")
+
+
+def fill_multimodal(
+    predict_fn: Callable[[Dict], Dict[str, np.ndarray]],
+    specs: Sequence[ModalitySpec],
+    outputs: Dict[str, Dict[str, zarr.Array]],
+    cfg: FillConfig,
+    n_frames: Dict[str, int],
+) -> Dict[str, object]:
+    """Fill the gaps of all target modalities in one pass.
+
+    Args:
+        predict_fn: gets a batch ``{modality: {data (B,F,C,H,W) NaN = gap, t_mid, t_len, frame_valid
+            (B,F), classes (B,F,H,W)}, "lat_center", "lon_center", "date0" (B,)}`` in the same layout
+            and units as the training data of ``patchfill.multimodal`` and returns
+            ``{target: (B,F,C,H,W)}`` in the same units (NaN = no prediction).
+        specs: all input modalities. Targets need ``classes``.
+        outputs: per target the zarr arrays (frames of ``output_frames``, lat, lon) by variable name,
+            plus ``classes_name`` if the classes should be stored too.
+        n_frames: frames per patch of each modality, shorter windows are padded.
+
+    As ``fill_dataset``: patches don't overlap, observed values are kept, patches without fillable
+    gaps or without any observation (in any modality) are skipped, pixels off land are NaN. Only
+    gaps whose class is in ``cfg.fill_classes`` are written, whatever predict_fn returns.
+
+    Returns pixel counts per target (per frame and pixel, variables of a modality share their gaps).
+    """
+    targets = [s for s in specs if s.is_target]
+    if any(s.classes is None for s in targets):
+        raise ValueError("target modalities need classes")
+    land = {s.name: land_mask(s.ds["lat"].values, s.ds["lon"].values) for s in specs}
+    out_idx = {s.name: output_frames(s, cfg) for s in targets}
+    owner = {s.name: frame_owner(s, cfg) for s in targets}
+    tiles = [(a, b) for a, b in fill_tiles(specs[0], cfg) if any(_tile(land[s.name], s, a, b, cfg).any() for s in specs)]
+    writers = {s.name: _ChunkedAppender(outputs[s.name]) for s in targets}
+    stats = {"windows": cfg.n_windows, "land_tiles": len(tiles), "patches": 0, "patches_without_observation": 0,
+             "targets": {s.name: {"frames": len(out_idx[s.name]), "observed": 0,
+                                  "filled": {int(c): 0 for c in cfg.fill_classes},
+                                  "filled_without_own_observation": 0, "fillable_not_filled": 0,
+                                  "not_fillable_on_land": 0} for s in targets}}
+
+    def write(frames):
+        for name, f in frames.items():
+            writers[name].append(f)
+
+    with ThreadPoolExecutor(1) as reader, ThreadPoolExecutor(1) as writer:
+        nxt = reader.submit(_load_window, specs, land, cfg, 0)
+        writing = None
+        for i in tqdm.tqdm(range(cfg.n_windows), desc="windows"):
+            win = nxt.result()
+            if i + 1 < cfg.n_windows:
+                nxt = reader.submit(_load_window, specs, land, cfg, i + 1)
+            w0 = cfg.window_start(i)
+
+            # fillable gaps in the frames this window writes
+            own, fill, result = {}, {}, {}
+            for s in targets:
+                w = win[s.name]
+                own[s.name] = np.isin(w["idx"], out_idx[s.name][owner[s.name] == i])
+                fill[s.name] = (np.isnan(w["data"]).any(1) & np.isin(w["classes"], list(cfg.fill_classes))
+                                & land[s.name] & own[s.name][:, None, None])
+                result[s.name] = w["data"].copy()
+
+            todo = []
+            for a, b in tiles:
+                if not any(_tile(fill[s.name], s, a, b, cfg).any() for s in targets):
+                    continue
+                if not any(np.isfinite(_tile(win[s.name]["data"], s, a, b, cfg)).any() for s in specs):
+                    stats["patches_without_observation"] += 1
+                    continue
+                todo.append((a, b))
+            stats["patches"] += len(todo)
+
+            for k in range(0, len(todo), cfg.batch_size):
+                part = todo[k:k + cfg.batch_size]
+                pred = predict_fn(_make_batch(specs, win, part, w0, cfg, n_frames))
+                for s in targets:
+                    nf = len(win[s.name]["idx"])
+                    for p, (a, b) in zip(pred[s.name], part):
+                        res = _tile(result[s.name], s, a, b, cfg)                      # view
+                        hide = _tile(fill[s.name], s, a, b, cfg)[:, None] & np.isnan(res)
+                        res[hide] = p[:nf][hide]
+                        if not np.isfinite(_tile(win[s.name]["data"], s, a, b, cfg)).any():
+                            stats["targets"][s.name]["filled_without_own_observation"] += int(
+                                (hide.any(1) & np.isfinite(res).all(1)).sum())
+
+            frames = {}
+            for s in targets:
+                o = own[s.name]
+                res, cls, fl = result[s.name][o], win[s.name]["classes"][o], fill[s.name][o]
+                ok = np.isfinite(res).all(1)
+                st = stats["targets"][s.name]
+                st["observed"] += int((ok & ~fl).sum())
+                for c in cfg.fill_classes:
+                    st["filled"][int(c)] += int((ok & fl & (cls == c)).sum())
+                st["fillable_not_filled"] += int((~ok & fl).sum())
+                st["not_fillable_on_land"] += int((~ok & ~fl)[:, land[s.name]].sum())
+                frames[s.name] = {v: res[:, c] for c, v in enumerate(s.vars)}
+                if s.classes_name in outputs[s.name]:
+                    frames[s.name][s.classes_name] = cls
+            if writing is not None:
+                writing.result()
+            writing = writer.submit(write, frames)
+        writing.result()
+    for w in writers.values():
+        w.close()
+    return stats
+
+
+def _tile(a: np.ndarray, s: ModalitySpec, lat_top: float, lon_left: float, cfg: FillConfig) -> np.ndarray:
+    """View of one tile of an array (..., lat, lon)."""
+    i, j, h = s.lat_index(lat_top), s.lon_index(lon_left), s.pixels(cfg.tile_deg)
+    return a[..., i:i + h, j:j + h]
+
+
+def _make_batch(specs, win, tiles, w0, cfg: FillConfig, n_frames) -> Dict:
+    b = len(tiles)
+    batch = {"lat_center": np.array([a - cfg.tile_deg / 2 for a, _ in tiles], np.float32),
+             "lon_center": np.array([o + cfg.tile_deg / 2 for _, o in tiles], np.float32),
+             "date0": np.full(b, w0)}
+    for s in specs:
+        w, n = win[s.name], n_frames[s.name]
+        d = {"data": np.stack([_pad_frames(_tile(w["data"], s, a, o, cfg), n, np.nan) for a, o in tiles]),
+             "t_mid": np.repeat(_pad_frames(w["t_mid"], n, 0)[None], b, 0),
+             "t_len": np.repeat(_pad_frames(w["t_len"], n, 0)[None], b, 0),
+             "frame_valid": np.repeat((np.arange(n) < len(w["idx"]))[None], b, 0)}
+        if w["classes"] is not None:
+            d["classes"] = np.stack([_pad_frames(_tile(w["classes"], s, a, o, cfg), n, 0) for a, o in tiles])
+        batch[s.name] = d
+    return batch
